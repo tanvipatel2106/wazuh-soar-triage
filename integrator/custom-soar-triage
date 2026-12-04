@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path("/home/tanvi/wazuh-soar-triage")
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from engine.cache_store import CacheStore
+from engine.intel_clients import ThreatIntelClient
+from engine.ioc_extractor import extract_ioc_context
+from engine.responder import ActionResponder
+from engine.risk_scorer import score_alert
+
+
+def load_simple_config() -> dict:
+    # Minimal YAML-compatible parser for flat/list keys without external PyYAML dependency
+    cfg_path = PROJECT_ROOT / "config.yaml"
+    if not cfg_path.exists():
+        cfg_path = PROJECT_ROOT / "config.example.yaml"
+
+    config = {
+        "threat_intel": {
+            "abuseipdb_api_key": "",
+            "abuseipdb_max_age_days": 90,
+            "cache_ttl_hours": 24,
+            "request_timeout_seconds": 5,
+            "skip_private_ips": True,
+        },
+        "scoring": {
+            "low_threshold": 40,
+            "high_threshold": 75,
+            "sensitive_paths": ["/users/v1/login", "/users/v1/register", "/users/v1/_debug"],
+        },
+        "response": {
+            "mode": "dry-run",
+            "block_duration_minutes": 60,
+            "nginx_blocklist_path": "/etc/nginx/conf.d/soar_blocklist.conf",
+            "nginx_reload_cmd": "sudo nginx -t && sudo systemctl reload nginx",
+            "webhook_url": "",
+        },
+        "storage": {
+            "sqlite_path": str(PROJECT_ROOT / "data/soar_state.db"),
+            "triage_log_path": str(PROJECT_ROOT / "data/triage_events.log"),
+        },
+    }
+
+    try:
+        import yaml  # type: ignore
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        for section, values in loaded.items():
+            if isinstance(values, dict) and section in config:
+                config[section].update(values)
+    except Exception:
+        pass
+
+    return config
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        return 1
+
+    alert_file = Path(sys.argv[1])
+    if not alert_file.exists():
+        return 1
+
+    alert = json.loads(alert_file.read_text(encoding="utf-8"))
+    cfg = load_simple_config()
+
+    store = CacheStore(cfg["storage"]["sqlite_path"])
+    ioc_ctx = extract_ioc_context(alert)
+
+    dedup_key = f"{ioc_ctx.get('src_ip')}:{ioc_ctx.get('rule_id')}:{ioc_ctx.get('request_path')}"
+    if store.is_duplicate_alert(dedup_key, window_seconds=60):
+        return 0
+
+    intel_client = ThreatIntelClient(
+        cache_store=store,
+        api_key=cfg["threat_intel"]["abuseipdb_api_key"],
+        max_age_days=int(cfg["threat_intel"]["abuseipdb_max_age_days"]),
+        cache_ttl_hours=int(cfg["threat_intel"]["cache_ttl_hours"]),
+        timeout_seconds=int(cfg["threat_intel"]["request_timeout_seconds"]),
+        skip_private_ips=bool(cfg["threat_intel"]["skip_private_ips"]),
+    )
+    intel = intel_client.lookup_ip(ioc_ctx.get("src_ip"))
+
+    scoring = score_alert(
+        ioc_ctx=ioc_ctx,
+        intel=intel,
+        sensitive_paths=cfg["scoring"]["sensitive_paths"],
+        low_threshold=int(cfg["scoring"]["low_threshold"]),
+        high_threshold=int(cfg["scoring"]["high_threshold"]),
+    )
+
+    responder = ActionResponder(
+        cache_store=store,
+        mode=str(cfg["response"]["mode"]),
+        block_duration_minutes=int(cfg["response"]["block_duration_minutes"]),
+        nginx_blocklist_path=str(cfg["response"]["nginx_blocklist_path"]),
+        nginx_reload_cmd=str(cfg["response"]["nginx_reload_cmd"]),
+        webhook_url=str(cfg["response"]["webhook_url"]),
+        triage_log_path=str(cfg["storage"]["triage_log_path"]),
+    )
+    responder.execute(ioc_ctx, intel, scoring)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

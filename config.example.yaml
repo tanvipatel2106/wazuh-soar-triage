@@ -1,0 +1,25 @@
+threat_intel:
+  abuseipdb_api_key: ""
+  abuseipdb_max_age_days: 90
+  cache_ttl_hours: 24
+  request_timeout_seconds: 5
+  skip_private_ips: true
+
+scoring:
+  low_threshold: 40
+  high_threshold: 75
+  sensitive_paths:
+    - "/users/v1/login"
+    - "/users/v1/register"
+    - "/users/v1/_debug"
+
+response:
+  mode: "dry-run" # Options: "dry-run", "nginx", "ufw"
+  block_duration_minutes: 60
+  nginx_blocklist_path: "/etc/nginx/conf.d/soar_blocklist.conf"
+  nginx_reload_cmd: "sudo nginx -t && sudo systemctl reload nginx"
+  webhook_url: ""
+
+storage:
+  sqlite_path: "/home/tanvi/wazuh-soar-triage/data/soar_state.db"
+  triage_log_path: "/home/tanvi/wazuh-soar-triage/data/triage_events.log"
