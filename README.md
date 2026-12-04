@@ -50,16 +50,11 @@ A lightweight **SOAR (Security Orchestration, Automation and Response)** engine 
  
 ```mermaid
 flowchart TD
-    A["Nginx proxy"] -->|"access logs"| B["Wazuh manager"]
-    B -->|"alerts level 7+"| C["SOAR engine: enrich and score"]
-    C -->|"score 75+"| D["Auto-block IP"]
-    C -->|"score 40-74"| E["Analyst review"]
-    C -->|"score under 40"| F["Noise queue"]
-    D -.->|"deny IP"| A
-    F -->|"analyst ok"| H["Closed"]
-    D --> G[("Audit log")]
-    E --> G
-    H --> G
+    A["1. Nginx logs traffic"] --> B["2. Wazuh raises alert"]
+    B --> C["3. SOAR scores risk 0-100"]
+    C -->|"High 75+"| D["Block the IP"]
+    C -->|"Medium 40-74"| E["Analyst reviews"]
+    C -->|"Low under 40"| F["Analyst confirms noise"]
 ```
  
 **In plain words:** Nginx writes logs, Wazuh spots suspicious activity, and the SOAR engine scores each alert from 0 to 100. High scores get the attacker blocked automatically, medium scores go to a human, and low scores wait in a queue until an analyst confirms they are noise. Every decision is logged.
