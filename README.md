@@ -1,135 +1,199 @@
 # Wazuh SOAR Alert Triage & Automated Nginx Containment
-
+ 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Wazuh](https://img.shields.io/badge/SIEM-Wazuh-00A9E0)
 ![Nginx](https://img.shields.io/badge/Containment-Nginx-009639?logo=nginx&logoColor=white)
 ![SQLite](https://img.shields.io/badge/State_Store-SQLite-003B57?logo=sqlite&logoColor=white)
-
-A modular **Security Orchestration, Automation, and Response (SOAR)** engine built in Python for **Wazuh** and **Nginx**. It ingests real-time Wazuh alerts via `wazuh-integratord`, enriches Indicators of Compromise (IOCs) using local SQLite caching and AbuseIPDB v2, computes a composite `0–100` risk score, enforces automated reverse-proxy IP containment for active attacks, and routes low-risk noise through a human-in-the-loop analyst approval queue.
-
+![Status](https://img.shields.io/badge/status-lab%20project-blue)
+ 
+A lightweight **SOAR (Security Orchestration, Automation and Response)** engine in Python that sits between **Wazuh** and **Nginx**. It takes Wazuh alerts, enriches the attacker IP with threat intelligence, calculates a risk score from 0 to 100, and then either **blocks the IP automatically**, **queues the alert for an analyst**, or **holds low-risk noise for analyst sign-off**.
+ 
+> **Why this exists:** SOC analysts lose a lot of time on repetitive triage. This project automates the obvious cases (clear attacks get blocked, obvious noise gets queued), so a human only spends time where judgment is needed, and every decision is logged for audit.
+ 
 ---
-
+ 
+## Table of Contents
+ 
+- [Features](#features)
+- [How It Works](#how-it-works)
+- [Risk Scoring and Response Matrix](#risk-scoring-and-response-matrix)
+- [Scoring Example](#scoring-example)
+- [Repository Structure](#repository-structure)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Configuration Reference](#configuration-reference)
+- [Usage and Testing](#usage-and-testing)
+- [Design Decisions](#design-decisions)
+- [Security Considerations](#security-considerations)
+- [Limitations and Roadmap](#limitations-and-roadmap)
+- [Disclaimer](#disclaimer)
+- [Author](#author)
+ 
+---
+ 
+## Features
+ 
+- **Real-time ingestion** of Wazuh alerts through the native `wazuh-integratord` integration (level 7 and above).
+- **IOC extraction**: source IP, rule ID, level, description and requested HTTP path, with private (RFC1918) and public IPs told apart.
+- **Threat intelligence** from AbuseIPDB v2, skipped for private IPs and protected by a request timeout.
+- **SQLite caching** with TTL, so repeated lookups do not burn your API quota and alert bursts are de-duplicated.
+- **Transparent risk score** (0 to 100) built from rule severity, IP reputation and endpoint sensitivity.
+- **Automated containment**: adds `deny <IP>;` to an Nginx blocklist, validates with `nginx -t`, reloads, and sets a block expiry.
+- **Human-in-the-loop** review for medium-risk alerts and for low-risk noise (a CLI to approve and close cases).
+- **Audit trail**: every decision is written to `data/triage_events.log`.
+- **Dry-run mode** to test the full pipeline without touching Nginx.
+- **Tests** for offline alert replay and for the analyst approval flow.
+ 
+---
+ 
 ## How It Works
-
+ 
 ```mermaid
-flowchart TD
-    A[/"🌐 External Traffic / Attacker<br/>(HTTP Requests & API Floods)"/] --> B["🛡️ Nginx Reverse Proxy<br/>Logs traffic & enforces soar_blocklist.conf"]
-    B --> C["📡 Wazuh Manager (wazuh-integratord)<br/>Triggers on Rule Level ≥ 7"]
-    C --> D["⚙️ custom-soar-triage<br/>Python SOAR Engine Entrypoint"]
-
-    subgraph Pipeline["SOAR Triage & Enrichment Pipeline (/opt/wazuh-soar-triage)"]
-        direction TB
-        E["1️⃣ ioc_extractor.py<br/>Parses src_ip, rule metadata & HTTP path"] --> F{"2️⃣ cache_store.py<br/>Duplicate burst or<br/>cached IOC in SQLite?"}
-        F -- "Cache Miss (Public IP)" --> G["3️⃣ intel_clients.py<br/>Query AbuseIPDB v2 API"]
-        F -- "Cache Hit / Private IP" --> H["4️⃣ risk_scorer.py<br/>Compute 0–100 Composite Risk Score"]
-        G --> H
-    end
-
-    D --> E
-
-    H -- "Score ≥ 75<br/>(auto_block)" --> I["🚫 Automated Containment<br/>Append deny &lt;IP&gt;; → nginx -t → reload"]
-    H -- "Score 40–74<br/>(analyst_review)" --> J["🔍 SOC Investigation<br/>Flag open_review + send webhook"]
-    H -- "Score &lt; 40<br/>(benign_noise)" --> K["⏳ Human-in-the-Loop Queue<br/>Hold as pending_analyst_ok"]
-
-    I -. "Updates blocklist" .-> B
-    K --> L["👤 analyst_review.py<br/>Analyst inspects log & enters 'ok'<br/>→ closed_by_analyst"]
-
-    style A fill:#1e293b,stroke:#64748b,color:#f8fafc
-    style B fill:#065f46,stroke:#10b981,color:#ecfdf5
-    style C fill:#075985,stroke:#0ea5e9,color:#f0f9ff
-    style D fill:#312e81,stroke:#6366f1,color:#eef2ff
-    style I fill:#7f1d1d,stroke:#ef4444,color:#fef2f2
-    style J fill:#78350f,stroke:#f59e0b,color:#fffbeb
-    style K fill:#1e3a8a,stroke:#3b82f6,color:#eff6ff
-    style L fill:#14532d,stroke:#22c55e,color:#f0fdf4
+flowchart LR
+    A[Nginx proxy<br/>serves traffic, logs] -->|access logs| B[Wazuh manager<br/>alerts level 7+]
+    B -->|JSON alert via integratord| C[SOAR engine<br/>enrich + score 0-100]
+    C -->|75-100| D[Auto-block<br/>contained]
+    C -->|40-74| E[Analyst review<br/>open_review]
+    C -->|under 40| F[Noise queue<br/>pending_analyst_ok]
+    D -.->|deny IP, nginx -t, reload| A
+    F -->|analyst enters ok| H[Closed by analyst]
+    D --> G[(Audit log)]
+    E --> G
+    H --> G
 ```
-
-1. **Alert Ingestion (`integrator/custom-soar-triage`):** Wazuh Manager forwards JSON alerts at severity level `>= 7` through `wazuh-integratord` to `custom-soar-triage` under the `wazuh` user context.
-2. **IOC Extraction (`engine/ioc_extractor.py`):** Extracts source IP (`srcip`), rule metadata (`id`, `level`, `description`), and HTTP path, and distinguishes private/RFC1918 addresses from public IPs.
-3. **Cache & Deduplication (`engine/cache_store.py`):** Uses SQLite (`data/soar_state.db`) to deduplicate alert bursts and serve cached threat intelligence within the configured TTL.
-4. **Threat Intelligence (`engine/intel_clients.py`):** Queries AbuseIPDB v2 for uncached public IPs using a timeout-guarded request client.
-5. **Risk Scoring (`engine/risk_scorer.py`):** Computes a `0–100` score from Wazuh rule severity (`level * 3`, max `40`), AbuseIPDB confidence (`score * 0.5`, max `50`), and sensitive endpoint targeting (`+10` for routes such as `/users/v1/login`, `/users/v1/register`, and `/users/v1/_debug`).
-6. **Containment & Human Approval (`engine/responder.py` & `engine/analyst_review.py`):**
-   * **Score `>= 75` (`auto_block`):** Appends `deny <IP>;` to `/etc/nginx/conf.d/soar_blocklist.conf`, runs `nginx -t`, reloads Nginx, sets block expiration, and logs the action to `data/triage_events.log`.
-   * **Score `40–74` (`analyst_review`):** Flags the case as `open_review` and dispatches an optional webhook alert.
-   * **Score `< 40` (`benign_noise`):** Places the case in `pending_analyst_ok`, notifies the analyst, and keeps it open until an analyst reviews it via `analyst_review.py` and confirms `ok` (`closed_by_analyst`).
-
+ 
+**In plain words:** Nginx writes logs, Wazuh spots suspicious activity, and the SOAR engine scores each alert from 0 to 100. High scores get the attacker blocked automatically, medium scores go to a human, and low scores wait in a queue until an analyst confirms they are noise. Every decision is logged.
+ 
+### Pipeline steps
+ 
+| # | Stage | Module | What it does |
+|---|-------|--------|--------------|
+| 1 | Ingest | `integrator/custom-soar-triage` | Wazuh forwards JSON alerts at level 7+ and runs the script as the `wazuh` user. |
+| 2 | Extract | `engine/ioc_extractor.py` | Pulls out `srcip`, rule metadata and HTTP path; classifies private vs public IPs. |
+| 3 | Cache | `engine/cache_store.py` | SQLite (`data/soar_state.db`) de-duplicates bursts and serves cached intel within the TTL. |
+| 4 | Enrich | `engine/intel_clients.py` | Queries AbuseIPDB v2 for uncached public IPs with a timeout guard. |
+| 5 | Score | `engine/risk_scorer.py` | Combines severity, reputation and endpoint sensitivity into a 0-100 score. |
+| 6 | Respond | `engine/responder.py`, `engine/analyst_review.py` | Blocks, queues or holds the case, and writes the audit log. |
+ 
 ---
-
-## Risk Scoring & Response Matrix
-
+ 
+## Risk Scoring and Response Matrix
+ 
+**Formula**
+ 
+| Component | Calculation | Max points |
+|-----------|-------------|-----------:|
+| Wazuh rule severity | `level * 3` | 40 |
+| AbuseIPDB confidence | `abuse_score * 0.5` | 50 |
+| Sensitive endpoint hit | `+10` for `/users/v1/login`, `/users/v1/register`, `/users/v1/_debug` | 10 |
+ 
+**Response matrix**
+ 
 | Risk Score | Verdict | Case Status | Automated Action |
 | :--- | :--- | :--- | :--- |
-| **75 – 100** | `auto_block` | `contained` | Adds `deny <IP>;` to Nginx blocklist, validates (`nginx -t`), reloads Nginx, sets block TTL. |
-| **40 – 74** | `analyst_review` | `open_review` | Marks case for manual analyst review and triggers optional webhook alert. |
-| **0 – 39** | `benign_noise` | `pending_analyst_ok` | Notifies analyst and holds case in queue until analyst enters `ok` in `analyst_review.py`. |
-
+| **75 - 100** | `auto_block` | `contained` | Adds `deny <IP>;` to the Nginx blocklist, validates with `nginx -t`, reloads Nginx, sets a block TTL. |
+| **40 - 74** | `analyst_review` | `open_review` | Marks the case for manual review and sends an optional webhook alert. |
+| **0 - 39** | `benign_noise` | `pending_analyst_ok` | Notifies the analyst and holds the case until they enter `ok` in `analyst_review.py` (then `closed_by_analyst`). |
+ 
+### Scoring example
+ 
+A brute-force alert (rule level 10) against `/users/v1/login` from a public IP with an AbuseIPDB confidence of 80:
+ 
+```text
+severity   = min(10 * 3, 40)  = 30
+reputation = min(80 * 0.5, 50) = 40
+endpoint   = +10
+-------------------------------------
+score      = 80  ->  auto_block
+```
+ 
+The same alert from an IP with confidence 0 scores `30 + 0 + 10 = 40`, which goes to `analyst_review`.
+ 
 ---
-
+ 
 ## Repository Structure
-
+ 
 ```text
 wazuh-soar-triage/
-├── .gitignore                       # Excludes config.yaml, SQLite DBs, logs, and __pycache__
-├── config.example.yaml              # Template configuration (API keys, thresholds, response mode)
-├── install.sh                       # Automated deployment and permission setup script
-├── README.md                        # Project documentation
+├── .gitignore                       # Excludes config.yaml, SQLite DBs, logs, __pycache__
+├── config.example.yaml              # Template config (API key, thresholds, response mode)
+├── install.sh                       # Deployment and permission setup script
+├── README.md
 ├── integrator/
 │   └── custom-soar-triage           # Wazuh integration entrypoint (/var/ossec/integrations/)
 ├── engine/
 │   ├── __init__.py
-│   ├── ioc_extractor.py             # Alert parser & private/public IP classifier
+│   ├── ioc_extractor.py             # Alert parser and private/public IP classifier
 │   ├── cache_store.py               # SQLite persistence (IOC cache, blocks, audit queue)
-│   ├── intel_clients.py             # AbuseIPDB v2 API client with timeout & fallback
-│   ├── risk_scorer.py               # 0–100 risk scoring & verdict engine
-│   ├── responder.py                 # Nginx blocklist sync, webhook alerts & JSONL audit logger
-│   └── analyst_review.py            # Interactive CLI for reviewing & closing benign-noise alerts
+│   ├── intel_clients.py             # AbuseIPDB v2 client with timeout and fallback
+│   ├── risk_scorer.py               # 0-100 scoring and verdict engine
+│   ├── responder.py                 # Nginx blocklist sync, webhook alerts, JSONL audit log
+│   └── analyst_review.py            # Interactive CLI for reviewing and closing noise alerts
 └── tests/
-    ├── replay_alerts.py             # Offline multi-tier alert replay benchmark
-    └── test_noise_approval_flow.py  # Automated verification for human-in-the-loop noise closure
+    ├── replay_alerts.py             # Offline multi-tier alert replay
+    └── test_noise_approval_flow.py  # Verifies the human-in-the-loop noise closure
 ```
-
+ 
 ---
-
-## Installation & Setup
-
-### 1. Clone & Deploy
+ 
+## Prerequisites
+ 
+- Linux host running **Wazuh Manager** (4.x) with `wazuh-integratord` enabled
+- **Nginx** acting as the reverse proxy in front of the monitored app
+- **Python 3.10+**
+- A free **AbuseIPDB API key** ([get one here](https://www.abuseipdb.com/api))
+- `sudo` access (needed to edit Nginx config and register the integration)
+ 
+---
+ 
+## Installation
+ 
+### 1. Clone and deploy
+ 
 ```bash
-git clone [https://github.com/tanvipatel2106/wazuh-soar-triage.git](https://github.com/tanvipatel2106/wazuh-soar-triage.git)
+git clone https://github.com/tanvipatel2106/wazuh-soar-triage.git
 cd wazuh-soar-triage
 sudo ./install.sh
 ```
-
-### 2. Configure `/opt/wazuh-soar-triage/config.yaml`
-Edit `/opt/wazuh-soar-triage/config.yaml` to set your AbuseIPDB key and response mode (`"dry-run"` or `"nginx"`):
+ 
+### 2. Configure
+ 
 ```bash
 sudo nano /opt/wazuh-soar-triage/config.yaml
 ```
+ 
 ```yaml
 threat_intel:
   abuseipdb_api_key: "YOUR_ABUSEIPDB_API_KEY"
   skip_private_ips: true
-
+ 
 scoring:
   low_threshold: 40
   high_threshold: 75
-
+ 
 response:
-  mode: "nginx"
+  mode: "nginx"              # use "dry-run" first to test safely
   block_duration_minutes: 60
 ```
-
-### 3. Include Blocklist in Nginx
-Add this inside your Nginx `server` block and reload:
+ 
+> **Tip:** start with `mode: "dry-run"`. Verdicts are logged but nothing is blocked, so you can check the scoring before enabling real containment.
+ 
+### 3. Include the blocklist in Nginx
+ 
+Add this inside your `server` block:
+ 
 ```nginx
 include /etc/nginx/conf.d/soar_blocklist.conf;
 ```
+ 
 ```bash
 sudo nginx -t && sudo systemctl reload nginx
 ```
-
-### 4. Register Integration in Wazuh (`/var/ossec/etc/ossec.conf`)
-Add inside `<ossec_config>` and restart `wazuh-manager`:
+ 
+### 4. Register the integration in Wazuh
+ 
+Add the following inside `<ossec_config>` in `/var/ossec/etc/ossec.conf`:
+ 
 ```xml
 <integration>
   <name>custom-soar-triage</name>
@@ -137,23 +201,104 @@ Add inside `<ossec_config>` and restart `wazuh-manager`:
   <alert_format>json</alert_format>
 </integration>
 ```
+ 
 ```bash
 sudo systemctl restart wazuh-manager
 ```
-
+ 
 ---
-
-## Verification & Operations
-
-* **Analyst Noise Review CLI:**
-  ```bash
-  sudo -g wazuh python3 /opt/wazuh-soar-triage/engine/analyst_review.py
-  ```
-* **Multi-Tier Alert Replay Test:**
-  ```bash
-  python3 /opt/wazuh-soar-triage/tests/replay_alerts.py
-  ```
-* **Human-in-the-Loop Noise Approval Test:**
-  ```bash
-  python3 /opt/wazuh-soar-triage/tests/test_noise_approval_flow.py
-  ```
+ 
+## Configuration Reference
+ 
+| Key | Default | Description |
+|-----|---------|-------------|
+| `threat_intel.abuseipdb_api_key` | none | AbuseIPDB v2 API key. Keep it out of Git. |
+| `threat_intel.skip_private_ips` | `true` | Do not query intel for RFC1918 addresses. |
+| `scoring.low_threshold` | `40` | Scores below this are `benign_noise`. |
+| `scoring.high_threshold` | `75` | Scores at or above this are `auto_block`. |
+| `response.mode` | `"nginx"` | `"nginx"` enforces blocks, `"dry-run"` only logs. |
+| `response.block_duration_minutes` | `60` | How long a blocked IP stays in the blocklist. |
+ 
+---
+ 
+## Usage and Testing
+ 
+**Review and close benign-noise cases (analyst CLI)**
+ 
+```bash
+sudo -g wazuh python3 /opt/wazuh-soar-triage/engine/analyst_review.py
+```
+ 
+**Replay alerts across all three score tiers (offline)**
+ 
+```bash
+python3 /opt/wazuh-soar-triage/tests/replay_alerts.py
+```
+ 
+**Test the human-in-the-loop approval flow**
+ 
+```bash
+python3 /opt/wazuh-soar-triage/tests/test_noise_approval_flow.py
+```
+ 
+**Watch decisions live**
+ 
+```bash
+tail -f /opt/wazuh-soar-triage/data/triage_events.log
+```
+ 
+---
+ 
+## Design Decisions
+ 
+- **Local SQLite instead of a server database:** zero setup, one file, enough for a single-manager deployment.
+- **Cache with TTL:** keeps within AbuseIPDB's free-tier limits and speeds up repeated offenders.
+- **Fail-safe intel client:** timeouts and fallbacks mean an API outage never crashes the Wazuh integration.
+- **`nginx -t` before every reload:** a bad blocklist entry cannot take the proxy down.
+- **Noise is not silently dropped:** low-risk alerts stay open until a human approves closing them, which keeps an audit trail and prevents missed true positives.
+- **Explainable score:** a simple weighted formula an analyst can verify by hand, rather than a black box.
+ 
+---
+ 
+## Security Considerations
+ 
+- Never commit `config.yaml` (it holds your API key). It is already in `.gitignore`.
+- The integration runs as the `wazuh` user. Grant it only the permissions it needs for the blocklist file and the Nginx reload.
+- Blocking by IP can hit legitimate users behind shared NAT or proxies. Use block expiry and review the blocklist regularly.
+- Consider an allowlist (office IPs, monitoring, health checks) so trusted sources are never auto-blocked.
+ 
+---
+ 
+## Limitations and Roadmap
+ 
+**Current limitations**
+ 
+- Blocks IPv4/IPv6 addresses only at the Nginx layer, not at the host firewall.
+- A single threat-intel source (AbuseIPDB).
+- Sensitive endpoints are currently defined in code.
+ 
+**Planned improvements**
+ 
+- [ ] IP allowlist in `config.yaml`
+- [ ] Additional intel sources (VirusTotal, AlienVault OTX)
+- [ ] Configurable sensitive-endpoint list
+- [ ] Automatic expiry job for old blocklist entries
+- [ ] Slack or Telegram notifications
+- [ ] MITRE ATT&CK tagging in the audit log
+- [ ] Docker-based demo lab
+ 
+---
+ 
+## Disclaimer
+ 
+This is an educational lab project. Test it only on systems you own or are authorized to use, and validate thoroughly in `dry-run` mode before enabling automated blocking anywhere important.
+ 
+---
+ 
+## Author
+ 
+**Tanvi Patel**
+ 
+GitHub: [@tanvipatel2106](https://github.com/tanvipatel2106)
+ 
+ 
