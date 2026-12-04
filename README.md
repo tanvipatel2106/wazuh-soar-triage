@@ -49,15 +49,15 @@ A lightweight **SOAR (Security Orchestration, Automation and Response)** engine 
 ## How It Works
  
 ```mermaid
-flowchart LR
-    A[Nginx proxy<br/>serves traffic, logs] -->|access logs| B[Wazuh manager<br/>alerts level 7+]
-    B -->|JSON alert via integratord| C[SOAR engine<br/>enrich + score 0-100]
-    C -->|75-100| D[Auto-block<br/>contained]
-    C -->|40-74| E[Analyst review<br/>open_review]
-    C -->|under 40| F[Noise queue<br/>pending_analyst_ok]
-    D -.->|deny IP, nginx -t, reload| A
-    F -->|analyst enters ok| H[Closed by analyst]
-    D --> G[(Audit log)]
+flowchart TD
+    A["Nginx proxy"] -->|"access logs"| B["Wazuh manager"]
+    B -->|"alerts level 7+"| C["SOAR engine: enrich and score"]
+    C -->|"score 75+"| D["Auto-block IP"]
+    C -->|"score 40-74"| E["Analyst review"]
+    C -->|"score under 40"| F["Noise queue"]
+    D -.->|"deny IP"| A
+    F -->|"analyst ok"| H["Closed"]
+    D --> G[("Audit log")]
     E --> G
     H --> G
 ```
