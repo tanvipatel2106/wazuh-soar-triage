@@ -48,17 +48,36 @@ A lightweight **SOAR (Security Orchestration, Automation and Response)** engine 
  
 ## How It Works
  
-```mermaid
-flowchart TD
-    A["1. Nginx logs traffic"] --> B["2. Wazuh raises alert"]
-    B --> C["3. SOAR scores risk 0-100"]
-    C -->|"High 75+"| D["Block the IP"]
-    C -->|"Medium 40-74"| E["Analyst reviews"]
-    C -->|"Low under 40"| F["Analyst confirms noise"]
+ 
+```text
++---------------+      +--------------------+
+|  Nginx proxy  |      |   Wazuh manager    |
+|  writes logs  | ---> |   alert level 7+   |
++---------------+      +--------------------+
+                                 |
+                                 v
++-----------------------------------------------------------------+
+|         SOAR ENGINE : decides what to do with each alert        |
+|                                                                 |
+|  +---------+     +---------+     +---------+     +---------+    |
+|  |1.EXTRACT|     | 2.CACHE |     | 3.LOOKUP|     | 4.SCORE |    |
+|  |IP, rule,| --> |seen this| --> |AbuseIPDB| --> | 0 to 100|    |
+|  | and page|     |IP before|     |(new IPs)|     |   risk  |    |
+|  +---------+     +---------+     +---------+     +---------+    |
+|                                                                 |
++-------------------------------------------------------+---------+
+                                                        |
+          +----------------------+----------------------+          
+          |                      |                      |
+          v                      v                      v
++-------------------+  +-------------------+  +-------------------+
+|    BLOCK THE IP   |  |  ANALYST REVIEWS  |  |  CONFIRM AS NOISE |
+|   score 75 - 100  |  |   score 40 - 74   |  |   score under 40  |
+|  adds deny IP to  |  |  a human decides  |  |  analyst types ok |
+|  Nginx blocklist  |  |     what to do    |  | to close the case |
++-------------------+  +-------------------+  +-------------------+
 ```
- 
-**In plain words:** Nginx writes logs, Wazuh spots suspicious activity, and the SOAR engine scores each alert from 0 to 100. High scores get the attacker blocked automatically, medium scores go to a human, and low scores wait in a queue until an analyst confirms they are noise. Every decision is logged.
- 
+
 ### Pipeline steps
  
 | # | Stage | Module | What it does |
